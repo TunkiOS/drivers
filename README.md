@@ -40,3 +40,15 @@ Use the actual i915 node reported by the system. The probe restricts submission 
 [PureDarwin pins Mesa 26.1.6](https://github.com/PureDarwin/PureDarwin/blob/5a6063e44899297b280ae8909bf5971343e716db/nix/pkgs/mesa/mesa.nix). Source review suggests building inside that Mesa tree with Gallium Iris. In src/gallium/drivers/iris/iris_screen.c, iris_screen_create needs a DRM fd, initialized DRI configuration and context isolation. Check softpin, batch-first, handle LUT and fence-array support. iris_program.c selects ELK for Gen8 and BRW for newer generations, so enable INTEL_USE_ELK for Broadwell. ISL handles layout, while Iris can own buffer placement, state emission and synchronization. Those interfaces are internal to Mesa. Pin the build and avoid GL and Vulkan entry points.
 
 Next prove an Iris render-target clear and mapped readback on each device. Then lower the two vertex and two fragment functions to NIR, preserving resource indices, vertex fetch, interpolation, texture sampling, depth and sRGB conversion. Validate the same quad readback before exporting TKPMetalOpenDevice from a native provider. No native renderer is registered yet. Require backend kTKPMetalNative, both passes, a visible scene and repeated successful frames on each machine before claiming hardware support.
+
+## CMake checks
+
+Set TKP_ROOT and INDIUM_ROOT as above. With CMake 3.22+, a C++20 compiler and libdrm headers, use the following on Linux.
+
+```sh
+cmake -S . -B .build -DBUILD_AIRJITD=ON -DBUILD_I915_PROBE=ON -DBUILD_PAL_TESTS=ON
+cmake --build .build
+ctest --test-dir .build --output-on-failure
+```
+
+The tests check device selection and rejection of a non-DRM descriptor. The adapter compiles as an object until PD_METAL_ARCHIVE is supplied with a Darwin toolchain. On macOS, enable BUILD_TEMPLE to build the reference application under the build directory. To exercise a real device, run check-library with a path to default.metallib.
