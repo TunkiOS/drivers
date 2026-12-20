@@ -1,0 +1,26 @@
+name: Metal drivers
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: TunkiOS/Platform
+          ref: 36fe327f7e6c34f71d63103078d16eab8fe75051
+          path: deps/Platform
+      - uses: actions/checkout@v4
+        with:
+          repository: darlinghq/indium
+          ref: 8423a7d2f053167030d2bc4a227f96243c740667
+          path: deps/indium
+      - run: sudo apt-get update && sudo apt-get install -y libdrm-dev
+      - run: >-
+          cmake -S . -B build -DTKP_ROOT="$PWD/deps/Platform"
+          -DINDIUM_ROOT="$PWD/deps/indium" -DBUILD_AIRJITD=ON
+          -DBUILD_I915_PROBE=ON -DBUILD_PAL_TESTS=ON
+      - run: cmake --build build --parallel 2
+      - run: ctest --test-dir build --output-on-failure
