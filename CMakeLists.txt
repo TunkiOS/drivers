@@ -69,3 +69,8 @@ if(BUILD_PAL_TESTS)
     add_test(NAME pal_selection COMMAND check-pal)
   endif()
 endif()
+
+option(BUILD_INTEL_METAL "Build the native Iris Metal provider with Mesa" OFF)
+if(BUILD_INTEL_METAL)
+  include(cmake/IntelMetal.cmake)
+endif()

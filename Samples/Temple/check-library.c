@@ -7,11 +7,19 @@
 
 // Draw through the real reflection shaders with identity projection and a
 // constant red input. Read back the blue tint in the middle of a BGRA8 sRGB target.
-static int draw(TKPMetalDevice device, void *pipeline, char **error) {
+static int draw(TKPMetalDevice device, void *pipeline, bool indexed, char **error) {
     const TKPMetalOperations *o = device.operations;
     void *queue = NULL, *cmd = NULL, *encoder = NULL, *vertices = NULL;
     void *source = NULL, *target = NULL, *depth = NULL;
+    void *attributes = NULL, *frame = NULL, *indices = NULL;
     int result = 1;
+    const float positions[4][4] = {{-1,-1,0,1},{-1,1,0,1},{1,1,0,1},{1,-1,0,1}};
+    const float generics[4][5] = {{0,1,0,0,1},{0,0,0,0,1},{1,0,0,0,1},{1,1,0,0,1}};
+    const uint32_t order[] = {0,1,2,0,2,3};
+    // Three padded columns of the normal matrix and three light vectors.
+    const float lighting[24] = {
+        1,0,0,0, 0,1,0,0, 0,0,1,0, 0.25f,0.25f,0.25f,0, 0,0,1,0, 0.25f,0.25f,0.25f,0
+    };
     const float quad[6][6] = {
         {-1,-1,0,1,0,1}, {-1,1,0,1,0,0}, {1,1,0,1,1,0},
         {-1,-1,0,1,0,1}, {1,1,0,1,1,0}, {1,-1,0,1,1,1},
@@ -32,7 +40,15 @@ static int draw(TKPMetalDevice device, void *pipeline, char **error) {
     REQUIRE(o->render_encoder_set_vertex_bytes && o->render_encoder_set_vertex_buffer &&
         o->render_encoder_set_fragment_texture && o->render_encoder_set_render_pipeline_state &&
         o->render_encoder_draw_primitives && o->render_encoder_end && o->render_encoder_release);
-    REQUIRE((vertices = o->device_new_buffer(device.handle, quad, sizeof quad, 0, error)));
+    if (indexed) {
+        REQUIRE(o->render_encoder_set_fragment_buffer && o->render_encoder_draw_indexed_primitives);
+        REQUIRE((vertices = o->device_new_buffer(device.handle, positions, sizeof positions, 0, error)));
+        REQUIRE((attributes = o->device_new_buffer(device.handle, generics, sizeof generics, 0, error)));
+        REQUIRE((frame = o->device_new_buffer(device.handle, lighting, sizeof lighting, 0, error)));
+        REQUIRE((indices = o->device_new_buffer(device.handle, order, sizeof order, 0, error)));
+    } else {
+        REQUIRE((vertices = o->device_new_buffer(device.handle, quad, sizeof quad, 0, error)));
+    }
     REQUIRE((source = o->device_new_texture(device.handle, &desc, error)));
     REQUIRE(o->texture_replace_region(source, region, 0, 0, pixels, sizeof pixels, 64, 0, error));
     desc.usage = 4;
@@ -52,22 +68,41 @@ static int draw(TKPMetalDevice device, void *pipeline, char **error) {
     REQUIRE(o->render_encoder_set_vertex_bytes(encoder, matrix, sizeof matrix, 2, error));
     REQUIRE(o->render_encoder_set_vertex_buffer(encoder, vertices, 0, 0, error));
     REQUIRE(o->render_encoder_set_fragment_texture(encoder, source, 0, error));
-    REQUIRE(o->render_encoder_draw_primitives(encoder, 3, 0, 6, 1, 0, error));
+    if (indexed) {
+        REQUIRE(o->render_encoder_set_vertex_buffer(encoder, attributes, 0, 1, error));
+        REQUIRE(o->render_encoder_set_vertex_buffer(encoder, frame, 0, 3, error));
+        REQUIRE(o->render_encoder_set_fragment_buffer(encoder, frame, 0, 3, error));
+        REQUIRE(o->render_encoder_draw_indexed_primitives(encoder, 3, 6, 1, indices, 0, 1, 0, 0, error));
+    } else {
+        REQUIRE(o->render_encoder_draw_primitives(encoder, 3, 0, 6, 1, 0, error));
+    }
     bool ended = o->render_encoder_end(encoder, error);
     encoder = NULL;
     REQUIRE(ended);
     REQUIRE(o->command_buffer_commit(cmd, error));
     REQUIRE(o->command_buffer_wait_until_completed(cmd, error));
+#ifdef CHECK_COMPILE_ONLY
+    // The no-op DRM shim never executes a batch. Keep pixel tests separate.
+    puts("compiled and submitted through the no-op DRM shim");
+    result = 0;
+    goto done;
+#endif
     memset(pixels, 0, sizeof pixels);
     REQUIRE(o->texture_get_bytes(target, pixels, sizeof pixels, 64, 0, region, 0, 0, error));
     unsigned char *p = pixels + (16 * 8 + 8) * 4;
     printf("center BGRA %u %u %u %u\n", p[0], p[1], p[2], p[3]);
-    REQUIRE(p[0] >= 36 && p[0] <= 42 && p[1] == 0 && p[2] >= 250 && p[3] >= 248 && p[3] <= 252);
+    if (indexed) {
+        // Half-intensity linear red encoded as sRGB.
+        REQUIRE(p[0] == 0 && p[1] == 0 && p[2] >= 186 && p[2] <= 190 && p[3] == 255);
+    } else REQUIRE(p[0] >= 36 && p[0] <= 42 && p[1] == 0 && p[2] >= 250 && p[3] >= 248 && p[3] <= 252);
     result = 0;
 done:
     if (encoder) o->render_encoder_release(encoder);
     if (cmd) o->command_buffer_release(cmd);
     if (queue) o->command_queue_release(queue);
+    if (frame) o->buffer_release(frame);
+    if (attributes) o->buffer_release(attributes);
+    if (indices) o->buffer_release(indices);
     if (vertices) o->buffer_release(vertices);
     if (depth) o->texture_release(depth);
     if (source) o->texture_release(source);
@@ -86,10 +121,30 @@ int main(int argc, char **argv) {
     void *data = malloc(length);
     if (!data || fread(data, 1, length, f) != (size_t)length) return 2;
     fclose(f);
+#ifdef CHECK_PROVIDER
+    extern TKPStatus TKPMetalOpenDevice(uint32_t, size_t, TKPMetalDevice *);
+    TKPMetalDevice device;
+    if (TKPMetalOpenDevice(kTKPMetalVersion, 0, &device)) {
+        fprintf(stderr, "No compatible device\n");
+        return 1;
+    }
+    TKPMetal_device_properties props = {0};
+    device.operations->device_properties_get(device.handle, &props);
+#ifdef CHECK_HARDWARE
+    if (props.vendor_id != 0x8086 || (props.device_id != 0x162b && props.device_id != 0x46a6)) {
+        fprintf(stderr, "Expected an Intel hardware device\n");
+        device.operations->device_release(device.handle);
+        return 1;
+    }
+#else
+    if (props.kind != 3) return 1;
+#endif
+#else
     const TKPInterface *platform = TKPGetInterface(kTKPVersion);
     const TKPMetalInterface *api = platform->extension(kTKPMetalExtension, kTKPMetalVersion);
     TKPMetalDevice device;
     if (!api || api->openDevice(0, &device)) { fprintf(stderr, "No Metal device\n"); return 1; }
+#endif
     const TKPMetalOperations *o = device.operations;
     printf("device: %s\n", o->device_name(device.handle));
     char *error = NULL;
@@ -126,7 +181,7 @@ int main(int argc, char **argv) {
         }
         void *pipeline = o->device_new_render_pipeline_state(device.handle, &d, &error);
         if (!pipeline) goto done;
-        int failed = i && draw(device, pipeline, &error);
+        int failed = draw(device, pipeline, i == 0, &error);
         o->render_pipeline_release(pipeline);
         if (failed) goto done;
         puts(i ? "quad pipeline created" : "temple pipeline created");
