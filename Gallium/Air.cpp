@@ -336,9 +336,14 @@ class Lower {
                               {nir_tex_src_offset, offset(op, 7, false)}}));
         }
         if (name.starts_with("air.read_texture_2d.")) {
-            require(op.arg_size() == 6 && zero(op, 3) && literal(op, 5) == 0, "Unsupported texture read");
+            // Older compilers pass the texture, coordinate, level and a final
+            // word. Newer ones add the read sampler and an offset.
+            bool sampled = op.arg_size() == 6;
+            unsigned coord = sampled ? 2 : 1;
+            require((sampled || op.arg_size() == 4) && (!sampled || zero(op, 3)) &&
+                    literal(op, op.arg_size() - 1) == 0, "Unsupported texture read");
             return lanes(tex(nir_texop_txf, image(false), 0,
-                             {{nir_tex_src_coord, arg(2)}, {nir_tex_src_lod, arg(4)}}));
+                             {{nir_tex_src_coord, arg(coord)}, {nir_tex_src_lod, arg(op.arg_size() - 2)}}));
         }
         if (name.starts_with("air.gather_texture_2d.")) {
             require(screen->caps.max_texture_gather_components, "The GPU cannot gather texels");
