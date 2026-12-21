@@ -8,13 +8,14 @@
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <unordered_map>
 #include "pipe/p_screen.h"
 #include "compiler/nir/nir_builder.h"
 
-namespace Intel {
+namespace Gallium {
 namespace {
 void require(bool ok, const char *why) {
     if (!ok) throw std::runtime_error(why);
@@ -80,6 +81,8 @@ class Lower {
     llvm::Module &module;
     Link &link;
     bool vertex;
+    bool constants = false;
+    unsigned maxConstantBuffers = 0;
     std::unordered_map<llvm::Value *, nir_def *> values;
     std::unordered_map<llvm::Value *, unsigned> resources;
     struct Pointer { unsigned index; nir_def *offset; };
@@ -133,6 +136,7 @@ class Lower {
                 values[&arg] = input(arg, VARYING_SLOT_VAR0 + (it - link.varying.begin()), fsInput++);
             } else if (kind == "air.buffer") {
                 unsigned i = location(md);
+                require(!constants || i + 1 < maxConstantBuffers, "Buffer index beyond the constant buffers");
                 pointers[&arg] = {i, nir_imm_int(&b, 0)};
                 (vertex ? link.vertexBuffers : link.fragmentBuffers) |= 1u << i;
             } else if (kind == "air.texture" && !vertex) resources[&arg] = location(md);
@@ -212,8 +216,19 @@ class Lower {
         case llvm::Instruction::Load: {
             auto p = pointers.at(op.getOperand(0));
             require(op.getType()->getScalarType()->isFloatTy(), "Expected a float buffer element");
-            value = nir_load_ssbo(&b, width(op.getType()), 32, nir_imm_int(&b, p.index), p.offset);
-            b.shader->info.num_ssbos = std::max<unsigned>(b.shader->info.num_ssbos, p.index + 1);
+            // The translator only reads buffers, so a constant buffer serves
+            // where the stage has no shader buffers. Slot 0 stays the default
+            // uniform block.
+            if (constants) {
+                _nir_load_ubo_indices range{};
+                range.range = ~0u;
+                value = _nir_build_load_ubo(&b, width(op.getType()), 32, nir_imm_int(&b, p.index + 1),
+                                            p.offset, range);
+                b.shader->info.num_ubos = std::max<unsigned>(b.shader->info.num_ubos, p.index + 2);
+            } else {
+                value = nir_load_ssbo(&b, width(op.getType()), 32, nir_imm_int(&b, p.index), p.offset);
+                b.shader->info.num_ssbos = std::max<unsigned>(b.shader->info.num_ssbos, p.index + 1);
+            }
             break;
         }
         case llvm::Instruction::ZExt: value = src(0); break;
@@ -267,6 +282,14 @@ public:
         auto *node = metadata(module, vertex);
         auto *fn = entry(node);
         b = nir_builder_init_simple_shader(stage, screen->nir_options[stage], "%s", fn->getName().str().c_str());
+        auto &caps = screen->shader_caps[stage];
+        constants = !caps.max_shader_buffers;
+#ifdef TKP_TEST_SOFTPIPE
+        // Lets the software test library draw through the constant buffer path.
+        if (getenv("TKP_TEST_CONSTANT_BUFFERS")) constants = true;
+#endif
+        maxConstantBuffers = caps.max_const_buffers;
+        (vertex ? link.vertexConstants : link.fragmentConstants) = constants;
         try {
             auto *out = llvm::dyn_cast<llvm::MDNode>(field(node, 1));
             require(out && out->getNumOperands() <= 16, "Invalid AIR outputs");
