@@ -13,6 +13,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <unordered_set>
+#include <vector>
 #include "compiler/glsl_types.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
@@ -121,8 +122,10 @@ struct Texture : Resource {
         tmpl.height0 = info.height;
         tmpl.depth0 = tmpl.array_size = 1;
         tmpl.last_level = info.mipmap_level_count - 1;
-        tmpl.bind = info.pixel_format == 252 ? PIPE_BIND_DEPTH_STENCIL :
-                    (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW);
+        // MTLTextureUsageShaderRead lets a shader sample the depth texture.
+        tmpl.bind = info.pixel_format == 252 ?
+            PIPE_BIND_DEPTH_STENCIL | (info.usage & 1 ? PIPE_BIND_SAMPLER_VIEW : 0) :
+            (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW);
         res = dev->screen->resource_create(dev->screen, &tmpl);
         check(res, "Texture allocation failed");
     }
@@ -147,6 +150,62 @@ struct Texture : Resource {
         device->ctx->texture_unmap(device->ctx, map);
     }
 };
+
+// Metal sampler descriptor values: address modes clamp to edge, mirror clamp
+// to edge, repeat, mirror repeat, clamp to zero and clamp to border colour;
+// nearest and linear filters; no, nearest and linear mip filtering; border
+// colours transparent black, opaque black and opaque white; and comparisons
+// in Gallium's order.
+struct SamplerState { TKPMetal_sampler_descriptor desc; };
+void validate(const TKPMetal_sampler_descriptor &s) {
+    check(s.min_filter < 2 && s.mag_filter < 2 && s.mip_filter < 3 && s.s_address_mode < 6 &&
+          s.t_address_mode < 6 && s.r_address_mode < 6 && s.border_color < 3 && s.compare_function < 8 &&
+          s.max_anisotropy <= 16 && s.lod_min_clamp >= 0 && s.lod_min_clamp <= s.lod_max_clamp,
+          "Invalid sampler descriptor");
+}
+pipe_sampler_state samplerState(pipe_screen *screen, const TKPMetal_sampler_descriptor &s, bool compare,
+                                pipe_format format) {
+    validate(s);
+    bool zero = false, border = false;
+    auto wrap = [&](uint32_t mode) -> unsigned {
+        switch (mode) {
+        case 0: return PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+        case 1:
+            check(screen->caps.texture_mirror_clamp_to_edge, "The GPU cannot mirror clamp to edge");
+            return PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE;
+        case 2: return PIPE_TEX_WRAP_REPEAT;
+        case 3: return PIPE_TEX_WRAP_MIRROR_REPEAT;
+        case 4: zero = true; return PIPE_TEX_WRAP_CLAMP_TO_BORDER;
+        default: border = true; return PIPE_TEX_WRAP_CLAMP_TO_BORDER;
+        }
+    };
+    pipe_sampler_state state{};
+    state.wrap_s = wrap(s.s_address_mode);
+    state.wrap_t = wrap(s.t_address_mode);
+    state.wrap_r = wrap(s.r_address_mode);
+    // Clamp to zero borders in transparent black, so it shares the one border
+    // colour only with a sampler whose colour is transparent black.
+    check(!(zero && border) || !s.border_color, "Clamp to zero needs a transparent black border");
+    float alpha = border && s.border_color ? 1.f : 0.f, rgb = border && s.border_color == 2 ? 1.f : 0.f;
+    state.border_color = {{rgb, rgb, rgb, alpha}};
+    state.border_color_format = format;
+    state.min_img_filter = s.min_filter ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+    state.mag_img_filter = s.mag_filter ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+    state.min_mip_filter = s.mip_filter == 2 ? PIPE_TEX_MIPFILTER_LINEAR :
+                           s.mip_filter ? PIPE_TEX_MIPFILTER_NEAREST : PIPE_TEX_MIPFILTER_NONE;
+    state.unnormalized_coords = !s.normalized_coordinates;
+    if (s.max_anisotropy > 1)
+        state.max_anisotropy = unsigned(std::min<float>(s.max_anisotropy, screen->caps.max_texture_anisotropy));
+    // Metal's default maximum is effectively unbounded. No texture has more
+    // than 14 levels, and drivers store the clamp in a few fixed-point bits.
+    state.max_lod = std::min(s.lod_max_clamp, 16.f);
+    state.min_lod = std::min(s.lod_min_clamp, state.max_lod);
+    if (compare) {
+        state.compare_mode = PIPE_TEX_COMPARE_R_TO_TEXTURE;
+        state.compare_func = s.compare_function;
+    }
+    return state;
+}
 
 struct Pipeline {
     Ref<Device> device;
@@ -214,7 +273,9 @@ struct Draw {
     Ref<Depth> depth;
     unsigned cull = 0;
     std::array<Binding,16> vertex{}, fragment{};
-    std::array<Ref<Texture>,16> textures{};
+    // Indexed by stage: vertex, then fragment.
+    std::array<std::array<Ref<Texture>,16>,2> textures{};
+    std::array<std::array<Ref<SamplerState>,16>,2> samplers{};
     Ref<Buffer> indices;
     unsigned indexSize = 0, start = 0, count = 0;
 };
@@ -252,17 +313,19 @@ struct Encoder {
     ~Encoder() { command->encoding = false; }
 };
 
+constexpr mesa_shader_stage stages[] = {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT};
 struct Bound {
     pipe_context *ctx;
     void *blend = nullptr, *raster = nullptr, *depth = nullptr;
-    void *samplers[16]{};
-    unsigned samplerCount = 0;
+    std::array<std::vector<void *>,2> samplers;
+    std::array<unsigned,2> views{};
     ~Bound() {
-        ctx->set_sampler_views(ctx, MESA_SHADER_FRAGMENT, 0, 0, samplerCount, nullptr);
-        for (unsigned i = 0; i < samplerCount; ++i) {
-            void *empty = nullptr;
-            ctx->bind_sampler_states(ctx, MESA_SHADER_FRAGMENT, i, 1, &empty);
-            if (samplers[i]) ctx->delete_sampler_state(ctx, samplers[i]);
+        for (unsigned i = 0; i < 2; ++i) {
+            if (views[i]) ctx->set_sampler_views(ctx, stages[i], 0, 0, views[i], nullptr);
+            if (samplers[i].empty()) continue;
+            std::vector<void *> empty(samplers[i].size());
+            ctx->bind_sampler_states(ctx, stages[i], 0, empty.size(), empty.data());
+            for (auto *state : samplers[i]) if (state) ctx->delete_sampler_state(ctx, state);
         }
         ctx->bind_vs_state(ctx, nullptr);
         ctx->bind_fs_state(ctx, nullptr);
@@ -347,13 +410,13 @@ void Pass::run(Device &dev) {
                 streams[i].buffer_offset = v.offset;
                 count = i + 1;
             }
-            for (auto stage : {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT}) {
-                unsigned used = stage == MESA_SHADER_VERTEX ? p.link.vertexBuffers : p.link.fragmentBuffers;
-                if (!(used & (1u << i))) continue;
+            for (auto stage : stages) {
+                auto &use = stage == MESA_SHADER_VERTEX ? p.link.vertex : p.link.fragment;
+                if (!(use.buffers & (1u << i))) continue;
                 auto &v = stage == MESA_SHADER_VERTEX ? d.vertex[i] : d.fragment[i];
                 check(v.buffer && v.offset < v.buffer->bytes.size(), "Missing shader buffer");
                 upload(v.buffer);
-                bool constants = stage == MESA_SHADER_VERTEX ? p.link.vertexConstants : p.link.fragmentConstants;
+                bool constants = use.constants;
                 unsigned size = unsigned(v.buffer->bytes.size() - v.offset);
                 if (constants) {
                     // A constant buffer must start aligned. Bind at most the
@@ -372,25 +435,44 @@ void Pass::run(Device &dev) {
                     ctx->set_shader_buffers(ctx, stage, i, 1, &buf, 0);
                 }
             }
-            if (p.link.textureMask & (1u << i)) {
-                auto t = d.textures[i];
-                check(t && t->device.get() == &dev && t.get() != color.get(), "Invalid texture binding");
+        }
+        for (unsigned s = 0; s < 2; ++s) {
+            auto &use = s ? p.link.fragment : p.link.vertex;
+            std::vector<pipe_sampler_view *> views;
+            pipe_format format = PIPE_FORMAT_NONE;
+            for (unsigned index : use.textures) {
+                auto t = d.textures[s][index];
+                check(t && t->device.get() == &dev, "Missing texture");
+                check(t.get() != color.get() && t.get() != depth.get(), "A texture is also an attachment");
                 pipe_sampler_view tmpl{};
                 u_sampler_view_default_template(&tmpl, t->res, t->res->format);
                 auto *view = ctx->create_sampler_view(ctx, t->res, &tmpl);
+                if (!view) for (auto *made : views) pipe_sampler_view_reference(&made, nullptr);
                 check(view, "Cannot create texture view");
-                state.samplerCount = i + 1;
-                ctx->set_sampler_views(ctx, MESA_SHADER_FRAGMENT, i, 1, 0, &view);
-                pipe_sampler_view_reference(&view, nullptr);
-                pipe_sampler_state sampler{};
-                sampler.wrap_s = sampler.wrap_t = sampler.wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
-                sampler.min_img_filter = sampler.mag_img_filter = PIPE_TEX_FILTER_LINEAR;
-                sampler.min_mip_filter = p.link.mipMask & (1u << i) ? PIPE_TEX_MIPFILTER_LINEAR : PIPE_TEX_MIPFILTER_NONE;
-                sampler.max_lod = t->res->last_level;
-                state.samplers[i] = ctx->create_sampler_state(ctx, &sampler);
-                check(state.samplers[i], "Cannot create sampler");
-                ctx->bind_sampler_states(ctx, MESA_SHADER_FRAGMENT, i, 1, &state.samplers[i]);
+                views.push_back(view);
+                format = t->res->format;
             }
+            if (!views.empty()) {
+                state.views[s] = views.size();
+                ctx->set_sampler_views(ctx, stages[s], 0, views.size(), 0, views.data());
+                for (auto *view : views) pipe_sampler_view_reference(&view, nullptr);
+            }
+            for (auto &sampler : use.samplers) {
+                auto *desc = &sampler.state;
+                if (sampler.index >= 0) {
+                    auto bound = d.samplers[s][sampler.index];
+                    check(bool(bound), "Missing sampler state");
+                    desc = &bound->desc;
+                }
+                // The border colour follows the view's format on some GPUs;
+                // the three Metal colours read the same in every channel order
+                // these formats have.
+                auto info = samplerState(dev.screen, *desc, sampler.compare, format);
+                state.samplers[s].push_back(ctx->create_sampler_state(ctx, &info));
+                check(state.samplers[s].back(), "Cannot create sampler");
+            }
+            if (!state.samplers[s].empty())
+                ctx->bind_sampler_states(ctx, stages[s], 0, state.samplers[s].size(), state.samplers[s].data());
         }
         ctx->set_vertex_buffers(ctx, count, streams);
         pipe_draw_info info;
@@ -558,8 +640,25 @@ TKPMetalOperations operations() {
             enc.state.vertex.at(i) = {std::make_shared<Buffer>(enc.command->device, bytes, n), 0};
         });
     };
+    o.device_new_sampler_state = [](H, const TKPMetal_sampler_descriptor *d, Err e) {
+        return checked(e, [&] {
+            check(d, "Missing sampler descriptor");
+            validate(*d);
+            return own(std::make_shared<SamplerState>(SamplerState{*d}));
+        });
+    };
+    o.sampler_state_release = drop<SamplerState>;
+    o.render_encoder_set_vertex_texture = [](H h, H t, uint32_t i, Err e) {
+        return encode(h, e, [&](Encoder &enc) { enc.state.textures[0].at(i) = t ? get<Texture>(t) : nullptr; });
+    };
     o.render_encoder_set_fragment_texture = [](H h, H t, uint32_t i, Err e) {
-        return encode(h, e, [&](Encoder &enc) { enc.state.textures.at(i) = t ? get<Texture>(t) : nullptr; });
+        return encode(h, e, [&](Encoder &enc) { enc.state.textures[1].at(i) = t ? get<Texture>(t) : nullptr; });
+    };
+    o.render_encoder_set_vertex_sampler_state = [](H h, H st, uint32_t i, Err e) {
+        return encode(h, e, [&](Encoder &enc) { enc.state.samplers[0].at(i) = st ? get<SamplerState>(st) : nullptr; });
+    };
+    o.render_encoder_set_fragment_sampler_state = [](H h, H st, uint32_t i, Err e) {
+        return encode(h, e, [&](Encoder &enc) { enc.state.samplers[1].at(i) = st ? get<SamplerState>(st) : nullptr; });
     };
     o.render_encoder_draw_primitives = [](H h, uint64_t type, uint32_t start, uint32_t count,
                                           uint32_t instances, uint32_t base, Err e) {
