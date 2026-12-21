@@ -22,13 +22,18 @@ Stage libTKPMetalNative.dylib under /usr/lib in the test image. Check the staged
 
 ## Host checks
 
-Use Clang and LLVM 19 on Debian trixie, Meson 1.4 or newer, Ninja and CMake. The [workflow](../.github/workflows/gallium.yml) lists packages and the archive digest. Compile the sample on macOS with Samples/Temple/build.sh and supply its Contents/Resources/default.metallib. For a native Linux build use the unpacked upstream 26.1.6 sources.
+Use Clang and LLVM 19 on Debian trixie, Meson 1.4 or newer, Ninja and CMake. The [workflow](../.github/workflows/gallium.yml) lists packages and the archive digest. Compile the sample on macOS with Samples/Temple/build.sh and supply its Contents/Resources/default.metallib. Compile the texture cases on macOS too, and supply the result as TEXTURES_METALLIB. For a native Linux build use the unpacked upstream 26.1.6 sources.
+
+```sh
+xcrun -sdk macosx metal -c Gallium/textures.metal -o textures.air
+xcrun -sdk macosx metallib textures.air -o textures.metallib
+```
 
 ```sh
 export PATH="/usr/lib/llvm-19/bin:$PATH" CC=clang CXX=clang++
 cmake -S . -B .build/test -G Ninja -DBUILD_INTEL_METAL=ON \
   -DMESA_SOURCE_DIR="$MESA_SOURCE_DIR" -DTEMPLE_METALLIB="$TEMPLE_METALLIB" \
-  -DGALLIUM_TEST_SOFTPIPE=ON -DGALLIUM_TEST_SHIM=ON
+  -DTEXTURES_METALLIB="$TEXTURES_METALLIB" -DGALLIUM_TEST_SOFTPIPE=ON -DGALLIUM_TEST_SHIM=ON
 cmake --build .build/test
 ctest --test-dir .build/test -V
 ```
@@ -37,7 +42,8 @@ The following passed on arm64 Linux.
 
 - The test-only softpipe provider checked bad libraries, ranges, clear and readback, resource retention, error handling and duplicate submission. Only the native library is installed.
 - Both Temple pipelines rendered through the same AIR translator on softpipe. The indexed lighting test returned BGRA (0, 0, 188, 255) and the reflection quad returned (39, 0, 253, 250).
-- Mesa's no-op DRM shim selected Iris 6100 (8086:162b) and Alder Lake-P (8086:46a6). These tests create and submit both pipelines. The shim cannot execute GPU work or establish pixel correctness.
+- [textures.c](../Gallium/textures.c) drew each function in [textures.metal](../Gallium/textures.metal) over a 16×16 target on softpipe, and every pixel matched, both through shader buffers and on the constant buffer path. The functions sample through a bound sampler and through constant samplers with repeat and border addressing, at an explicit level, with a bias and with gradients. They also read texels, compare and sample a depth texture, query the size and level count, sample in the vertex stage and gather.
+- Mesa's no-op DRM shim selected Iris 6100 (8086:162b) and Alder Lake-P (8086:46a6). These tests create and submit both Temple pipelines and every texture pipeline except the gather. The shim cannot execute GPU work or establish pixel correctness.
 - A separate production-only build installed libTKPMetalNative.so and rejected a machine with no compatible render node.
 
 ## Physical validation
@@ -46,4 +52,4 @@ First boot the early-2015 13-inch MacBook Pro. Record its device ID and the outp
 
 ## Scope
 
-This implementation targets the migration workload. It handles single-block graphics functions, float vector arithmetic and conversion, constant linear 2D sampling, shared buffers, 2D RGBA/BGRA textures, depth32, one color target and non-instanced triangles. It stages shared buffers on submission and serializes work on one Gallium context per device. It does not provide general MSL compilation, compute kernels, arbitrary control flow, full Metal format and sampler coverage, or asynchronous command scheduling. Unsupported operations may fail after initialization. A failed command never triggers a device switch.
+This implementation targets the migration workload. It handles single-block graphics functions, float vector arithmetic and conversion, shared buffers, 2D RGBA/BGRA textures, depth32, one color target and non-instanced triangles. Both stages can sample, read and query 2D colour and depth textures of float or half lanes, through bound or constant samplers. Sampling covers implicit and explicit levels, bias, gradients, constant texel offsets, depth comparison and gather where the GPU has it. Sampler state covers Metal's filters, address modes, border colours, pixel coordinates, anisotropy and level clamps. Clamping a sample's level in the shader, mirror clamp to edge on a GPU without it, and textures written by a shader are refused. It stages shared buffers on submission and serializes work on one Gallium context per device. It does not provide general MSL compilation, compute kernels, arbitrary control flow, texture types beyond 2D, full Metal format coverage, or asynchronous command scheduling. Unsupported operations may fail after initialization. A failed command never triggers a device switch.

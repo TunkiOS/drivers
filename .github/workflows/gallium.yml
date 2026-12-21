@@ -4,7 +4,7 @@ permissions:
   contents: read
 jobs:
   shaders:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - name: Compile the reference application and shader library
@@ -13,13 +13,17 @@ jobs:
             xcodebuild -downloadComponent MetalToolchain
           fi
           Samples/Temple/build.sh
+      - name: Compile the texture cases
+        run: |
+          mkdir -p libraries
+          cp Samples/Temple/build/Temple.app/Contents/Resources/{default.metallib,LICENSE.txt} libraries/
+          xcrun -sdk macosx metal -c Gallium/textures.metal -o textures.air
+          xcrun -sdk macosx metallib textures.air -o libraries/textures.metallib
       - uses: actions/upload-artifact@v4
         with:
           name: Temple-library
           retention-days: 1
-          path: |
-            Samples/Temple/build/Temple.app/Contents/Resources/default.metallib
-            Samples/Temple/build/Temple.app/Contents/Resources/LICENSE.txt
+          path: libraries
   native:
     needs: shaders
     runs-on: ubuntu-24.04
@@ -64,7 +68,8 @@ jobs:
           cmake -S . -B build -G Ninja -DTKP_ROOT="$PWD/deps/Platform" \
             -D${{ matrix.option }}=ON -DMESA_SOURCE_DIR="$PWD/deps/mesa-26.1.6" \
             -DGALLIUM_TEST_SOFTPIPE=ON -DGALLIUM_TEST_SHIM=ON -DMESA_EXTRA_OPTIONS=-Doptimization=1 \
-            -DTEMPLE_METALLIB="$PWD/deps/library/default.metallib"
+            -DTEMPLE_METALLIB="$PWD/deps/library/default.metallib" \
+            -DTEXTURES_METALLIB="$PWD/deps/library/textures.metallib"
           cmake --build build
           ctest --test-dir build --output-on-failure -V
           cmake --install build --prefix "$PWD/stage"

@@ -1,4 +1,5 @@
 // Translate a read-only, straight-line AIR graphics entry point into Gallium NIR.
+// Textures are 2D colour or depth textures; samplers are bound or constant.
 // Binding indices and varying names come from AIR metadata, never shader names.
 #include "Air.hpp"
 #include <llvm/Bitcode/BitcodeReader.h>
@@ -11,9 +12,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
+#include <vector>
 #include "pipe/p_screen.h"
 #include "compiler/nir/nir_builder.h"
+#include "util/half_float.h"
 
 namespace Gallium {
 namespace {
@@ -76,15 +80,58 @@ unsigned width(llvm::Type *type) {
     return count;
 }
 
+// A constant sampler: two 64-bit words, the second zero. From bit 0: the s, t
+// and r address modes (3 bits each), mag, min and mip filters (2 bits each),
+// pixel coordinates, the comparison (4 bits), anisotropy - 1 (4 bits), the
+// minimum and maximum LOD as binary16, then the border colour (2 bits).
+TKPMetal_sampler_descriptor constantSampler(uint64_t word, uint64_t extra) {
+    require(!extra && !(word >> 58), "Unsupported constant sampler");
+    auto bits = [&](unsigned at, unsigned count) { return unsigned(word >> at) & ((1u << count) - 1); };
+    // Zero clamps to the border colour, so transparent black is clamp to zero.
+    auto address = [&](unsigned at) {
+        static const uint32_t modes[] = {5, 0, 2, 3};
+        unsigned mode = bits(at, 3);
+        require(mode < 4, "Unsupported sampler address mode");
+        return modes[mode];
+    };
+    TKPMetal_sampler_descriptor s{};
+    s.s_address_mode = address(0);
+    s.t_address_mode = address(3);
+    s.r_address_mode = address(6);
+    s.mag_filter = bits(9, 2);
+    s.min_filter = bits(11, 2);
+    s.mip_filter = bits(13, 2);
+    require(s.mag_filter < 2 && s.min_filter < 2 && s.mip_filter < 3, "Unsupported sampler filter");
+    s.normalized_coordinates = !bits(15, 1);
+    // Metal's comparison order, from the shading language's none, less,
+    // less_equal, greater, greater_equal, equal, not_equal, always and never.
+    static const uint32_t compare[] = {0, 1, 3, 4, 6, 2, 5, 7, 0};
+    require(bits(16, 4) < 9, "Unsupported sampler comparison");
+    s.compare_function = compare[bits(16, 4)];
+    s.max_anisotropy = bits(20, 4) + 1;
+    s.lod_min_clamp = _mesa_half_to_float(uint16_t(bits(24, 16)));
+    s.lod_max_clamp = _mesa_half_to_float(uint16_t(bits(40, 16)));
+    s.border_color = bits(56, 2);
+    require(s.border_color < 3, "Unsupported sampler border colour");
+    return s;
+}
+
 class Lower {
     nir_builder b;
     llvm::Module &module;
     Link &link;
     bool vertex;
+    pipe_screen *screen = nullptr;
+    Stage *stage = nullptr;
     bool constants = false;
     unsigned maxConstantBuffers = 0;
     std::unordered_map<llvm::Value *, nir_def *> values;
-    std::unordered_map<llvm::Value *, unsigned> resources;
+    struct Texture { unsigned slot; bool depth; };
+    std::unordered_map<llvm::Value *, Texture> textures;
+    std::unordered_map<llvm::Value *, unsigned> samplerArguments;
+    // What makes two Gallium sampler slots the same: the Metal index, or the
+    // constant sampler's first word, and whether the slot compares.
+    std::vector<std::tuple<int, uint64_t, bool>> samplerKeys;
     struct Pointer { unsigned index; nir_def *offset; };
     std::unordered_map<llvm::Value *, Pointer> pointers;
     std::vector<llvm::MDNode *> outputs;
@@ -138,10 +185,188 @@ class Lower {
                 unsigned i = location(md);
                 require(!constants || i + 1 < maxConstantBuffers, "Buffer index beyond the constant buffers");
                 pointers[&arg] = {i, nir_imm_int(&b, 0)};
-                (vertex ? link.vertexBuffers : link.fragmentBuffers) |= 1u << i;
-            } else if (kind == "air.texture" && !vertex) resources[&arg] = location(md);
+                stage->buffers |= 1u << i;
+            } else if (kind == "air.texture") textures[&arg] = texture(md);
+            else if (kind == "air.sampler") samplerArguments[&arg] = location(md);
             else throw std::runtime_error("Unsupported AIR argument " + kind);
         }
+    }
+    // A sampled or read 2D colour or depth texture of float or half lanes.
+    Texture texture(llvm::MDNode *md) {
+        std::string type;
+        bool readable = false;
+        for (unsigned i = 2; i < md->getNumOperands(); ++i) {
+            auto key = text(md, i);
+            if (key == "air.arg_type_name" && i + 1 < md->getNumOperands()) type = text(md, i + 1);
+            if (key == "air.sample" || key == "air.read") readable = true;
+            require(key != "air.write" && key != "air.read_write", "Texture writes are unsupported");
+        }
+        require(readable, "Expected a sampled or read texture");
+        bool depth = type.starts_with("depth2d<");
+        auto element = type.substr(type.find('<') + 1);
+        require((depth || type.starts_with("texture2d<")) &&
+                (element.starts_with("float,") || element.starts_with("float>") ||
+                 (!depth && (element.starts_with("half,") || element.starts_with("half>")))),
+                "Only 2D float textures are supported");
+        unsigned index = location(md);
+        auto &slots = stage->textures;
+        auto it = std::find(slots.begin(), slots.end(), index);
+        if (it == slots.end()) {
+            require(slots.size() < screen->shader_caps[b.shader->info.stage].max_sampler_views,
+                    "More textures than the GPU binds");
+            it = slots.insert(slots.end(), index);
+        }
+        return {unsigned(it - slots.begin()), depth};
+    }
+    unsigned sampler(llvm::Value *value, bool compare) {
+        Sampler s;
+        s.compare = compare;
+        uint64_t word = 0;
+        if (auto it = samplerArguments.find(value); it != samplerArguments.end()) s.index = int(it->second);
+        else {
+            auto *state = llvm::dyn_cast<llvm::GlobalVariable>(value->stripPointerCasts());
+            require(state && state->isConstant() && state->hasInitializer(),
+                    "Expected a sampler argument or constant sampler");
+            auto part = [&](unsigned i) {
+                auto *c = llvm::dyn_cast_or_null<llvm::ConstantInt>(state->getInitializer()->getAggregateElement(i));
+                require(c && c->getBitWidth() == 64, "Invalid sampler state");
+                return c->getZExtValue();
+            };
+            word = part(0);
+            s.state = constantSampler(word, part(1));
+        }
+        std::tuple<int, uint64_t, bool> key{s.index, word, compare};
+        auto it = std::find(samplerKeys.begin(), samplerKeys.end(), key);
+        if (it != samplerKeys.end()) return unsigned(it - samplerKeys.begin());
+        require(samplerKeys.size() < screen->shader_caps[b.shader->info.stage].max_texture_samplers,
+                "More samplers than the GPU binds");
+        samplerKeys.push_back(key);
+        stage->samplers.push_back(s);
+        return unsigned(samplerKeys.size() - 1);
+    }
+    uint64_t literal(llvm::CallInst &op, unsigned i) {
+        auto *c = llvm::dyn_cast<llvm::ConstantInt>(op.getArgOperand(i));
+        require(c, "Expected a constant texture operand");
+        return c->getZExtValue();
+    }
+    bool zero(llvm::CallInst &op, unsigned i) {
+        auto *c = llvm::dyn_cast<llvm::Constant>(op.getArgOperand(i));
+        return c && c->isNullValue();
+    }
+    // A constant texel offset, or null for none.
+    nir_def *offset(llvm::CallInst &op, unsigned i, bool gather) {
+        if (zero(op, i)) return nullptr;
+        auto *c = llvm::dyn_cast<llvm::Constant>(op.getArgOperand(i));
+        require(c, "Texel offsets must be constant");
+        auto &caps = screen->caps;
+        int low = gather ? caps.min_texture_gather_offset : caps.min_texel_offset;
+        int high = gather ? caps.max_texture_gather_offset : caps.max_texel_offset;
+        int lanes[2];
+        for (unsigned j = 0; j < 2; j++) {
+            auto *lane = llvm::dyn_cast_or_null<llvm::ConstantInt>(c->getAggregateElement(j));
+            require(lane, "Texel offsets must be constant");
+            lanes[j] = int(lane->getSExtValue());
+            require(lanes[j] >= low && lanes[j] <= high, "Texel offset out of the GPU's range");
+        }
+        return nir_imm_ivec2(&b, lanes[0], lanes[1]);
+    }
+    struct Source { nir_tex_src_type type; nir_def *def; };
+    nir_def *tex(nir_texop op, unsigned texture, unsigned samplerSlot, std::initializer_list<Source> sources,
+                 bool shadow = false, unsigned component = 0) {
+        std::vector<Source> used;
+        for (auto &s : sources) if (s.def) used.push_back(s);
+        auto *t = nir_tex_instr_create(b.shader, used.size());
+        t->op = op;
+        t->sampler_dim = GLSL_SAMPLER_DIM_2D;
+        t->dest_type = nir_tex_instr_is_query(t) ? nir_type_int32 : nir_type_float32;
+        t->texture_index = texture;
+        t->sampler_index = samplerSlot;
+        t->is_shadow = t->is_new_style_shadow = shadow;
+        t->component = component;
+        for (unsigned i = 0; i < used.size(); i++) {
+            t->src[i] = nir_tex_src_for_ssa(used[i].type, used[i].def);
+            if (used[i].type == nir_tex_src_coord) t->coord_components = used[i].def->num_components;
+        }
+        nir_def_init(&t->instr, &t->def, nir_tex_instr_dest_size(t), 32);
+        nir_builder_instr_insert(&b, &t->instr);
+        return &t->def;
+    }
+    nir_def *texturing(llvm::CallInst &op, const std::string &name) {
+        auto image = [&](bool depth) {
+            auto it = textures.find(op.getArgOperand(0));
+            require(it != textures.end() && it->second.depth == depth, "Texture argument does not match the operation");
+            return it->second.slot;
+        };
+        auto arg = [&](unsigned i) { return get(op.getArgOperand(i)); };
+        // Lanes stay 32-bit; half results round through binary16.
+        auto lanes = [&](nir_def *v) {
+            if (name.ends_with(".v4f16")) return nir_f2f32(&b, nir_f2f16(&b, v));
+            require(name.ends_with(".v4f32") || name.ends_with(".f32"), "Only float texture results are supported");
+            return v;
+        };
+        bool color = name.starts_with("air.sample_texture_2d.");
+        bool compare = name.starts_with("air.sample_compare_depth_2d.");
+        if (color || compare || name.starts_with("air.sample_depth_2d.")) {
+            // Depth forms carry a word after the sampler, and a comparison its
+            // reference after the coordinate. Then come a flag, the offset,
+            // whether the next float is a level or a bias, that float, the
+            // LOD clamp and a final word.
+            unsigned coord = color ? 2 : 3, at = coord + 1 + compare;
+            require(op.arg_size() == at + 6, "Invalid sample operation");
+            require(color || literal(op, 2) == 1, "Unsupported depth sample");
+            require(literal(op, at) == 1 && zero(op, at + 4) && literal(op, at + 5) == 0,
+                    "Unsupported sample options");
+            unsigned slot = image(!color);
+            nir_def *level = nullptr, *bias = nullptr;
+            if (literal(op, at + 2)) level = arg(at + 3);
+            else if (!zero(op, at + 3)) bias = arg(at + 3);
+            require(!vertex || level, "A vertex function must sample at an explicit level");
+            auto *v = tex(level ? nir_texop_txl : bias ? nir_texop_txb : nir_texop_tex, slot,
+                          sampler(op.getArgOperand(1), compare),
+                          {{nir_tex_src_coord, arg(coord)}, {nir_tex_src_offset, offset(op, at + 1, false)},
+                           {nir_tex_src_lod, level}, {nir_tex_src_bias, bias},
+                           {nir_tex_src_comparator, compare ? arg(coord + 1) : nullptr}}, compare);
+            return lanes(color || compare ? v : nir_channel(&b, v, 0));
+        }
+        if (name.starts_with("air.sample_texture_2d_grad.")) {
+            require(op.arg_size() == 9 && zero(op, 5) && literal(op, 6) == 1 && literal(op, 8) == 0,
+                    "Unsupported gradient sample");
+            return lanes(tex(nir_texop_txd, image(false), sampler(op.getArgOperand(1), false),
+                             {{nir_tex_src_coord, arg(2)}, {nir_tex_src_ddx, arg(3)}, {nir_tex_src_ddy, arg(4)},
+                              {nir_tex_src_offset, offset(op, 7, false)}}));
+        }
+        if (name.starts_with("air.read_texture_2d.")) {
+            // Older compilers pass the texture, coordinate, level and a final
+            // word. Newer ones add the read sampler and an offset.
+            bool sampled = op.arg_size() == 6;
+            unsigned coord = sampled ? 2 : 1;
+            require((sampled || op.arg_size() == 4) && (!sampled || zero(op, 3)) &&
+                    literal(op, op.arg_size() - 1) == 0, "Unsupported texture read");
+            return lanes(tex(nir_texop_txf, image(false), 0,
+                             {{nir_tex_src_coord, arg(coord)}, {nir_tex_src_lod, arg(op.arg_size() - 2)}}));
+        }
+        if (name.starts_with("air.gather_texture_2d.")) {
+            require(screen->caps.max_texture_gather_components, "The GPU cannot gather texels");
+            require(op.arg_size() == 7 && literal(op, 3) == 1 && literal(op, 5) < 4 && literal(op, 6) == 0,
+                    "Unsupported texture gather");
+            return lanes(tex(nir_texop_tg4, image(false), sampler(op.getArgOperand(1), false),
+                             {{nir_tex_src_coord, arg(2)}, {nir_tex_src_offset, offset(op, 4, true)}},
+                             false, unsigned(literal(op, 5))));
+        }
+        for (const char *depth : {"texture_2d", "depth_2d"}) {
+            bool isDepth = depth[0] == 'd';
+            auto query = [&](const char *what) { return name == std::string("air.get_") + what + "_" + depth; };
+            if (query("width") || query("height")) {
+                require(op.arg_size() == 2, "Invalid texture size query");
+                auto *size = tex(nir_texop_txs, image(isDepth), 0, {{nir_tex_src_lod, arg(1)}});
+                return nir_channel(&b, size, query("height"));
+            }
+            if (query("num_mip_levels")) {
+                require(op.arg_size() == 1, "Invalid texture level query");
+                return tex(nir_texop_query_levels, image(isDepth), 0, {});
+            }
+        }
+        return nullptr;
     }
     void address(llvm::GetElementPtrInst &op) {
         auto p = pointers.at(op.getPointerOperand());
@@ -163,33 +388,31 @@ class Lower {
         };
         // Keep NIR lanes at 32 bits and round through binary16 at explicit
         // conversion boundaries. The sampler returns 32-bit float lanes.
-        if (name.starts_with("air.convert.f.") && name.find("f16.f.") != std::string::npos)
-            return nir_f2f32(&b, nir_f2f16(&b, arg(0)));
-        if (name.starts_with("air.convert.f.")) return arg(0);
+        if (name.starts_with("air.convert.")) return convert(name, arg(0));
         if (name.starts_with("air.dot.")) return nir_fdot(&b, arg(0), arg(1));
         if (name.starts_with("air.fast_saturate.")) return nir_fsat(&b, arg(0));
         if (name.starts_with("air.mix.")) return nir_flrp(&b, arg(0), arg(1), arg(2));
-        if (name.starts_with("air.sample_texture_2d.")) {
-            require(op.arg_size() >= 3 && !vertex, "Invalid sample operation");
-            unsigned i = resources.at(op.getArgOperand(0));
-            auto *state = llvm::dyn_cast<llvm::GlobalVariable>(op.getArgOperand(1)->stripPointerCasts());
-            require(state && state->hasInitializer(), "Expected a constant sampler");
-            auto *word = llvm::dyn_cast_or_null<llvm::ConstantInt>(state->getInitializer()->getAggregateElement(0u));
-            require(word && word->getBitWidth() == 64, "Invalid sampler state");
-            uint64_t bits = word->getZExtValue();
-            require((bits & ~0x4000ull) == 34901797601020489ull, "Expected a normalized linear clamp sampler");
-            if (bits & 0x4000) link.mipMask |= 1u << i;
-            link.textureMask |= 1u << i;
-            nir_tex_builder tex{};
-            tex.coord = arg(2);
-            tex.texture_index = tex.sampler_index = i;
-            tex.dim = GLSL_SAMPLER_DIM_2D;
-            tex.dest_type = nir_type_float32;
-            auto *sample = nir_build_tex_struct(&b, nir_texop_tex, tex);
-            if (name.ends_with("f16")) return nir_f2f32(&b, nir_f2f16(&b, sample));
-            return sample;
-        }
+        // Only reads take it, and they ignore it.
+        if (name == "air.get_read_sampler") return nir_imm_int(&b, 0);
+        if (auto *v = texturing(op, name)) return v;
         throw std::runtime_error("Unsupported AIR intrinsic " + name);
+    }
+    // air.convert.<to>.<type>.<from>.<type>, each kind f, s or u. Integer
+    // lanes are 32-bit, so only float conversions change a value's bits.
+    nir_def *convert(const std::string &name, nir_def *v) {
+        auto field = [&](unsigned n) {
+            size_t at = 0;
+            for (unsigned i = 0; i < n; i++) at = name.find('.', at) + 1;
+            return name.substr(at, name.find('.', at) - at);
+        };
+        auto to = field(2), from = field(4), toType = field(3), fromType = field(5);
+        auto lane = [](const std::string &t) { return t.ends_with("i32") || t.ends_with("f32") || t.ends_with("f16"); };
+        require(lane(toType) && lane(fromType), "Unsupported AIR conversion");
+        if (to == "f" && from == "f")
+            return toType.ends_with("f16") ? nir_f2f32(&b, nir_f2f16(&b, v)) : v;
+        if (to == "f") return from == "s" ? nir_i2f32(&b, v) : nir_u2f32(&b, v);
+        if (from == "f") return to == "s" ? nir_f2i32(&b, v) : nir_f2u32(&b, v);
+        return v;
     }
     void store(unsigned i, nir_def *v) {
         auto *md = outputs.at(i);
@@ -277,19 +500,22 @@ class Lower {
     }
 public:
     Lower(llvm::Module &m, Link &l, bool isVertex) : module(m), link(l), vertex(isVertex) {}
-    nir_shader *run(pipe_screen *screen) {
-        auto stage = vertex ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT;
+    nir_shader *run(pipe_screen *gpu) {
+        screen = gpu;
+        auto kind = vertex ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT;
         auto *node = metadata(module, vertex);
         auto *fn = entry(node);
-        b = nir_builder_init_simple_shader(stage, screen->nir_options[stage], "%s", fn->getName().str().c_str());
-        auto &caps = screen->shader_caps[stage];
+        b = nir_builder_init_simple_shader(kind, screen->nir_options[kind], "%s", fn->getName().str().c_str());
+        stage = vertex ? &link.vertex : &link.fragment;
+        *stage = {};
+        auto &caps = screen->shader_caps[kind];
         constants = !caps.max_shader_buffers;
 #ifdef TKP_TEST_SOFTPIPE
         // Lets the software test library draw through the constant buffer path.
         if (getenv("TKP_TEST_CONSTANT_BUFFERS")) constants = true;
 #endif
         maxConstantBuffers = caps.max_const_buffers;
-        (vertex ? link.vertexConstants : link.fragmentConstants) = constants;
+        stage->constants = constants;
         try {
             auto *out = llvm::dyn_cast<llvm::MDNode>(field(node, 1));
             require(out && out->getNumOperands() <= 16, "Invalid AIR outputs");
@@ -297,6 +523,7 @@ public:
                 outputs.push_back(llvm::dyn_cast<llvm::MDNode>(field(out, i)));
             arguments(*fn, llvm::dyn_cast<llvm::MDNode>(field(node, 2)));
             for (auto &op : fn->front()) instruction(op);
+            b.shader->info.num_textures = uint8_t(stage->textures.size());
             nir_shader_gather_info(b.shader, b.impl);
             nir_validate_shader(b.shader, "AIR lowering");
             if (screen->finalize_nir) screen->finalize_nir(screen, b.shader, true);

@@ -40,7 +40,7 @@ Mesa's freedreno no-op DRM shim knows the Adreno 306 but not the 308. With GALLI
 export PATH="/usr/lib/llvm-19/bin:$PATH" CC=clang CXX=clang++
 cmake -S . -B .build/test -G Ninja -DBUILD_MSM8917_METAL=ON \
   -DMESA_SOURCE_DIR="$MESA_SOURCE_DIR" -DTEMPLE_METALLIB="$TEMPLE_METALLIB" \
-  -DGALLIUM_TEST_SOFTPIPE=ON -DGALLIUM_TEST_SHIM=ON
+  -DTEXTURES_METALLIB="$TEXTURES_METALLIB" -DGALLIUM_TEST_SOFTPIPE=ON -DGALLIUM_TEST_SHIM=ON
 cmake --build .build/test
 ctest --test-dir .build/test -V
 ```
@@ -50,6 +50,7 @@ The following passed on arm64 Linux in a Debian trixie container with Clang and 
 - Freedreno selected the copied shim's Adreno 308 as FD306A. Both Temple pipelines compiled through ir3 and were submitted. The shim cannot execute GPU work or establish pixel correctness.
 - With the shim reporting an Adreno 306, the provider found no device.
 - The softpipe provider passed the contract test. It rendered BGRA (0, 0, 188, 255) and (39, 0, 253, 250) both through shader buffers and when forced onto the constant buffer path that a3xx uses.
+- Every pixel of the texture cases in [textures.metal](../Gallium/textures.metal) matched on softpipe on both paths. Through the shim, ir3 compiled each of them for the Adreno 308 except the gather, which the a3xx cannot do.
 
 ## Physical validation
 
@@ -57,6 +58,6 @@ After the kernel work, boot the J2 Pro and confirm that a render node reports th
 
 ## Scope
 
-The provider is the one the Intel path uses, with the same limits. See the [Intel scope](../Intel/README.md#scope). One difference applies here. The a3xx generation has no shader storage buffers, so where a stage reports none, the translator reads Metal buffers as constant buffers. That also covers a4xx and a5xx vertex shaders. Buffer index n is bound to constant buffer n + 1, so indices stop at 14. Offsets must be multiples of 64 bytes. On the Adreno 308 at most 64 KiB of each buffer is bound, and a shader that reads past that reads undefined data.
+The provider is the one the Intel path uses, with the same limits. See the [Intel scope](../Intel/README.md#scope). One difference applies here. The a3xx generation has no shader storage buffers, so where a stage reports none, the translator reads Metal buffers as constant buffers. That also covers a4xx and a5xx vertex shaders. Buffer index n is bound to constant buffer n + 1, so indices stop at 14. Offsets must be multiples of 64 bytes. On the Adreno 308 at most 64 KiB of each buffer is bound, and a shader that reads past that reads undefined data. Freedreno reports no texture gather before a4xx, so a function that gathers fails to compile on the Adreno 308.
 
 Two Gallium details matter on freedreno. The provider holds a reference on Mesa's GLSL type table, which freedreno's a3xx context needs for its internal shaders and does not take itself. Screen.c calls freedreno's screen constructor directly, because the DRM entry point caches screens under the caller's descriptor, which the provider closes.
