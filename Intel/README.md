@@ -4,7 +4,7 @@
 
 PureDarwin revision f233c8e2dcc0c082424716fa4a7d78df055fccee builds **Mesa 26.1.6**. Its [i915 image recipe](https://github.com/PureDarwin/PureDarwin/blob/f233c8e2dcc0c082424716fa4a7d78df055fccee/nix/system/gpu-images.nix#L199-L214) copies the Intel build's libgallium, EGL, GL and GLES dylibs into **/usr/lib/pd-i915-mesa**. The [Mesa derivation](https://github.com/PureDarwin/PureDarwin/blob/f233c8e2dcc0c082424716fa4a7d78df055fccee/nix/pkgs/mesa/mesa.nix) selects Iris alongside Crocus on the Intel configuration. Check the booted image with `ls -l /usr/lib/pd-i915-mesa/libgallium*` and `pd-gfxinfo`. The path is specific to that image configuration.
 
-CMake looks for the runtime under that directory and in the target sysroot. The installed runtime lacks a public NIR and Gallium driver development interface. Use the matching Mesa source and generated headers to avoid depending on private dynamic symbols. CMake creates a private Meson source overlay in its build directory. Mesa supplies the Iris winsys, ELK for Gen8, BRW for newer Intel GPUs, ISL, NIR and Gallium. The native target disables the GL, EGL and Vulkan frontends. The shipped provider contains no software fallback. Initialization failure lets the PAL try the Darwin executor.
+CMake looks for the runtime under that directory and in the target sysroot. The installed runtime lacks a public NIR and Gallium driver development interface. Use the matching Mesa source and generated headers to avoid depending on private dynamic symbols. CMake creates a private Meson source overlay in its build directory, using the shared provider in [Gallium](../Gallium) and the i915 probe in [Screen.c](Screen.c). Mesa supplies the Iris winsys, ELK for Gen8, BRW for newer Intel GPUs, ISL, NIR and Gallium. The native target disables the GL, EGL and Vulkan frontends. The shipped provider contains no software fallback. Initialization failure lets the PAL try the Darwin executor.
 
 ## Building
 
@@ -22,13 +22,13 @@ Stage libTKPMetalNative.dylib under /usr/lib in the test image. Check the staged
 
 ## Host checks
 
-Use Clang and LLVM 19 on Debian trixie, Meson 1.4 or newer, Ninja and CMake. The [workflow](../.github/workflows/iris.yml) lists packages and the archive digest. Compile the sample on macOS with Samples/Temple/build.sh and supply its Contents/Resources/default.metallib. For a native Linux build use the unpacked upstream 26.1.6 sources.
+Use Clang and LLVM 19 on Debian trixie, Meson 1.4 or newer, Ninja and CMake. The [workflow](../.github/workflows/gallium.yml) lists packages and the archive digest. Compile the sample on macOS with Samples/Temple/build.sh and supply its Contents/Resources/default.metallib. For a native Linux build use the unpacked upstream 26.1.6 sources.
 
 ```sh
 export PATH="/usr/lib/llvm-19/bin:$PATH" CC=clang CXX=clang++
 cmake -S . -B .build/test -G Ninja -DBUILD_INTEL_METAL=ON \
   -DMESA_SOURCE_DIR="$MESA_SOURCE_DIR" -DTEMPLE_METALLIB="$TEMPLE_METALLIB" \
-  -DINTEL_TEST_SOFTPIPE=ON -DINTEL_TEST_SHIM=ON
+  -DGALLIUM_TEST_SOFTPIPE=ON -DGALLIUM_TEST_SHIM=ON
 cmake --build .build/test
 ctest --test-dir .build/test -V
 ```
@@ -42,7 +42,7 @@ The following passed on arm64 Linux.
 
 ## Physical validation
 
-First boot the early-2015 13-inch MacBook Pro. Record its device ID and the output of pd-gfxinfo, drmprobe and i915-probe. Require the marker readback described in the [repository guide](../README.md). Run `check-iris /path/to/default.metallib` on the target without the DRM shim. It loads the native provider directly, checks the vendor and device and verifies both rendered colors. INTEL_TEST_HARDWARE registers the same test in CTest when running on the device. Check the PAL selects kTKPMetalNative and run Temple with the replacement framework and a compatible MetalKit. Verify multiple visible frames and resizing. Repeat on Alder Lake-P separately. Both hardware runs are pending.
+First boot the early-2015 13-inch MacBook Pro. Record its device ID and the output of pd-gfxinfo, drmprobe and i915-probe. Require the marker readback described in the [repository guide](../README.md). Run `check-native /path/to/default.metallib` on the target without the DRM shim. It loads the native provider directly, checks the vendor and device and verifies both rendered colors. GALLIUM_TEST_HARDWARE registers the same test in CTest when running on the device. Check the PAL selects kTKPMetalNative and run Temple with the replacement framework and a compatible MetalKit. Verify multiple visible frames and resizing. Repeat on Alder Lake-P separately. Both hardware runs are pending.
 
 ## Scope
 

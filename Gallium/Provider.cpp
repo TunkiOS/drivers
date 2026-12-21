@@ -1,6 +1,7 @@
 // One serial Gallium context per device. Commands retain typed resources and
 // defer every draw until commit. A commit completes only after the pipe fence.
 #include "Air.hpp"
+#include "Screen.h"
 #include "TKPMetal.h"
 #include <algorithm>
 #include <array>
@@ -12,14 +13,14 @@
 #include <mutex>
 #include <stdexcept>
 #include <unordered_set>
+#include "compiler/glsl_types.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "util/u_draw.h"
 #include "util/u_inlines.h"
 #include "util/u_sampler.h"
 
-extern "C" pipe_screen *tkp_iris_screen(size_t index, uint32_t *id);
-namespace Intel {
+namespace Gallium {
 using H = TKPMetal_handle;
 using Err = TKPMetal_error;
 template<class T> using Ref = std::shared_ptr<T>;
@@ -32,19 +33,29 @@ template<class T> void drop(H h) { delete static_cast<Ref<T> *>(h); }
 template<class F> auto checked(Err e, F fn) noexcept -> decltype(fn()) {
     try { return fn(); }
     catch (const std::exception &error) { if (e) *e = strdup(error.what()); }
-    catch (...) { if (e) *e = strdup("Intel provider failure"); }
+    catch (...) { if (e) *e = strdup("Gallium provider failure"); }
     return {};
 }
 void check(bool pass, const char *why) {
     if (!pass) throw std::runtime_error(why);
 }
+// Drivers build internal shaders with GLSL types. Iris takes the table itself,
+// freedreno expects the API frontend to, and this provider is that frontend.
+struct TypeTable {
+    TypeTable() { glsl_type_singleton_init_or_ref(); }
+    ~TypeTable() { glsl_type_singleton_decref(); }
+    TypeTable(const TypeTable &) = delete;
+    TypeTable &operator=(const TypeTable &) = delete;
+};
 struct Device {
-    uint32_t id = 0;
+    // Declared first: held before the screen exists and after it is gone.
+    TypeTable types;
+    uint32_t vendor = 0, id = 0;
     pipe_screen *screen;
     pipe_context *ctx;
     std::recursive_mutex mutex;
-    explicit Device(size_t index) : screen(tkp_iris_screen(index, &id)) {
-        check(screen, "No compatible i915 render node");
+    explicit Device(size_t index) : screen(tkp_gallium_screen(index, &vendor, &id)) {
+        check(screen, "No compatible render node");
         if (!screen->nir_options[MESA_SHADER_VERTEX] || !screen->nir_options[MESA_SHADER_FRAGMENT]) {
             screen->destroy(screen);
             throw std::runtime_error("Driver has no NIR support");
@@ -78,7 +89,7 @@ struct Buffer : Resource {
         bytes.resize(length);
         if (data) memcpy(bytes.data(), data, length);
         res = pipe_buffer_create(dev->screen, PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER |
-                                PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_STREAM, length);
+                                PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER, PIPE_USAGE_STREAM, length);
         check(res, "Buffer allocation failed");
     }
     void upload() {
@@ -342,8 +353,24 @@ void Pass::run(Device &dev) {
                 auto &v = stage == MESA_SHADER_VERTEX ? d.vertex[i] : d.fragment[i];
                 check(v.buffer && v.offset < v.buffer->bytes.size(), "Missing shader buffer");
                 upload(v.buffer);
-                pipe_shader_buffer buf{v.buffer->res, unsigned(v.offset), unsigned(v.buffer->bytes.size() - v.offset)};
-                ctx->set_shader_buffers(ctx, stage, i, 1, &buf, 0);
+                bool constants = stage == MESA_SHADER_VERTEX ? p.link.vertexConstants : p.link.fragmentConstants;
+                unsigned size = unsigned(v.buffer->bytes.size() - v.offset);
+                if (constants) {
+                    // A constant buffer must start aligned. Bind at most the
+                    // largest one the GPU reads; a shader reading past it on
+                    // such a GPU is outside this provider's scope.
+                    auto &caps = dev.screen->caps;
+                    check(v.offset % std::max(1u, caps.constant_buffer_offset_alignment) == 0,
+                          "Buffer offset is not aligned for a constant buffer");
+                    pipe_constant_buffer buf{};
+                    buf.buffer = v.buffer->res;
+                    buf.buffer_offset = unsigned(v.offset);
+                    buf.buffer_size = std::min(size, caps.max_constant_buffer_size);
+                    ctx->set_constant_buffer(ctx, stage, i + 1, &buf);
+                } else {
+                    pipe_shader_buffer buf{v.buffer->res, unsigned(v.offset), size};
+                    ctx->set_shader_buffers(ctx, stage, i, 1, &buf, 0);
+                }
             }
             if (p.link.textureMask & (1u << i)) {
                 auto t = d.textures[i];
@@ -405,7 +432,7 @@ TKPMetalOperations operations() {
         *props = {};
         auto d = get<Device>(h);
         props->device_id = d->id;
-        props->vendor_id = d->id ? 0x8086 : 0;
+        props->vendor_id = d->vendor;
         props->registry_id = (uint64_t(props->vendor_id) << 32) | d->id;
         props->kind = d->id ? 1 : 3;
         props->has_unified_memory = true;
@@ -584,10 +611,10 @@ TKPStatus TKPMetalOpenDevice(uint32_t version, size_t index, TKPMetalDevice *out
     if (!out) return kTKPStatusInvalid;
     *out = {};
     if (version != kTKPMetalVersion) return kTKPStatusUnsupported;
-    static const auto table = Intel::operations();
+    static const auto table = Gallium::operations();
     try {
-        auto device = std::make_shared<Intel::Device>(index);
-        out->handle = Intel::own(device);
+        auto device = std::make_shared<Gallium::Device>(index);
+        out->handle = Gallium::own(device);
         out->operations = &table;
         out->backend = kTKPMetalNative;
         return kTKPStatusSuccess;

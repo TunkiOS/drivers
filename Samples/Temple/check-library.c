@@ -1,5 +1,7 @@
 // Load the stock app's shader library through a real PAL device.
 #include "TKPMetal.h"
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -131,8 +133,12 @@ int main(int argc, char **argv) {
     TKPMetal_device_properties props = {0};
     device.operations->device_properties_get(device.handle, &props);
 #ifdef CHECK_HARDWARE
-    if (props.vendor_id != 0x8086 || (props.device_id != 0x162b && props.device_id != 0x46a6)) {
-        fprintf(stderr, "Expected an Intel hardware device\n");
+    // The build passes the vendor and devices the provider under test accepts.
+    static const uint32_t devices[] = {CHECK_DEVICES};
+    bool expected = false;
+    for (size_t i = 0; i < sizeof devices / sizeof *devices; i++) expected |= props.device_id == devices[i];
+    if (props.vendor_id != CHECK_VENDOR || !expected) {
+        fprintf(stderr, "Expected a supported hardware device\n");
         device.operations->device_release(device.handle);
         return 1;
     }
