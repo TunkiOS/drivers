@@ -6,7 +6,7 @@
 
 struct pipe_screen;
 struct nir_shader;
-namespace Intel {
+namespace Gallium {
 struct Function {
     std::string name;
     std::vector<uint8_t> bitcode;
@@ -18,6 +18,10 @@ struct Link {
     std::vector<std::string> varying;
     uint32_t vertexBuffers = 0;
     uint32_t fragmentBuffers = 0;
+    // Set for a stage whose GPU has no shader buffers there, such as any
+    // a3xx stage. Its buffers are read as constant buffer index + 1.
+    bool vertexConstants = false;
+    bool fragmentConstants = false;
     uint32_t textureMask = 0;
     uint32_t mipMask = 0;
 };
