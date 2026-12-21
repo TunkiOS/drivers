@@ -41,6 +41,10 @@ Use the actual i915 node reported by the system. The probe restricts submission 
 
 The native provider now exports TKPMetalOpenDevice. It opens supported i915 render nodes, reads AIR from metallibs with LLVM, lowers graphics functions to NIR, submits through Gallium Iris and waits on Gallium fences. See [the Intel build and hardware checks](Intel/README.md) for the actual Mesa location, supported operations and validation status. The direct path makes no Vulkan or OpenGL calls. Hardware execution and presentation still need verification on each machine.
 
+## MSM8917
+
+The same provider builds for the MSM8917's Adreno 308 with Gallium freedreno. Only [Gallium](Gallium) is shared; each GPU adds a screen probe. Set BUILD_MSM8917_METAL instead of BUILD_INTEL_METAL, in a separate build directory. It compiles both Temple pipelines through freedreno's no-op shim, set to report an Adreno 308. On a3xx, Metal buffers are read as constant buffers. The base tree's kernel driver does not drive this GPU yet, so it finds no device on hardware. See [the MSM8917 build and kernel requirements](Qualcomm/README.md).
+
 ## CMake checks
 
 Set TKP_ROOT and INDIUM_ROOT as above. With CMake 3.22+, a C++20 compiler and libdrm headers, use the following on Linux.
