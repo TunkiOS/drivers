@@ -1,4 +1,4 @@
-name: Iris Metal
+name: Gallium Metal
 on: [pull_request, workflow_dispatch]
 permissions:
   contents: read
@@ -20,9 +20,18 @@ jobs:
           path: |
             Samples/Temple/build/Temple.app/Contents/Resources/default.metallib
             Samples/Temple/build/Temple.app/Contents/Resources/LICENSE.txt
-  iris:
+  native:
     needs: shaders
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - driver: iris
+            option: BUILD_INTEL_METAL
+          - driver: freedreno
+            option: BUILD_MSM8917_METAL
+    name: native (${{ matrix.driver }})
     container: debian:trixie
     steps:
       - name: Install Mesa build dependencies
@@ -49,12 +58,12 @@ jobs:
             curl --retry 3 -fLsS https://deb.debian.org/debian/pool/main/m/mesa/mesa_26.1.6.orig.tar.xz -o mesa.tar.xz
           echo "5296b88a0f1e012e2cb9ada150a2bbadf728ca81e5a4fb2ab43c83a4d2158606  mesa.tar.xz" | sha256sum -c -
           tar -xf mesa.tar.xz -C deps
-      - name: Exercise both Iris compilers and verify software readback
+      - name: Compile through the driver's no-op shim and verify software readback
         run: |
           export PATH=/usr/lib/llvm-19/bin:$PATH CC=clang CXX=clang++
           cmake -S . -B build -G Ninja -DTKP_ROOT="$PWD/deps/Platform" \
-            -DBUILD_INTEL_METAL=ON -DMESA_SOURCE_DIR="$PWD/deps/mesa-26.1.6" \
-            -DINTEL_TEST_SOFTPIPE=ON -DINTEL_TEST_SHIM=ON -DMESA_EXTRA_OPTIONS=-Doptimization=1 \
+            -D${{ matrix.option }}=ON -DMESA_SOURCE_DIR="$PWD/deps/mesa-26.1.6" \
+            -DGALLIUM_TEST_SOFTPIPE=ON -DGALLIUM_TEST_SHIM=ON -DMESA_EXTRA_OPTIONS=-Doptimization=1 \
             -DTEMPLE_METALLIB="$PWD/deps/library/default.metallib"
           cmake --build build
           ctest --test-dir build --output-on-failure -V
