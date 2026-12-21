@@ -1,26 +1,13 @@
 #include <string.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <stdio.h>
-#include "pipe/p_screen.h"
-struct pipe_screen *tkp_iris_screen(size_t index, uint32_t *id);
-
-#ifdef TKP_TEST_SOFTPIPE
-#include "softpipe/sp_public.h"
-#include "sw/null/null_sw_winsys.h"
-
-// The test library has a different filename and never probes for hardware.
-struct pipe_screen *tkp_iris_screen(size_t index, uint32_t *id) {
-    if (index) return NULL;
-    *id = 0;
-    return softpipe_create_screen(null_sw_create());
-}
-#else
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <i915_drm.h>
+#include "pipe/p_screen.h"
+#include "Screen.h"
 #include "util/driconf.h"
 #include "util/xmlconfig.h"
 #include "iris/drm/iris_drm_public.h"
@@ -30,7 +17,7 @@ static const driOptionDescription options[] = {
 #include "iris/driinfo_iris.h"
 };
 
-struct pipe_screen *tkp_iris_screen(size_t index, uint32_t *id) {
+struct pipe_screen *tkp_gallium_screen(size_t index, uint32_t *vendor, uint32_t *device) {
     // Render nodes only. Never open a display master or ask a loader to
     // substitute another driver. Match physical i915 before vendor ioctls.
     for (int minor = 128; minor < 192; ++minor) {
@@ -54,9 +41,11 @@ struct pipe_screen *tkp_iris_screen(size_t index, uint32_t *id) {
         driDestroyOptionCache(&cache);
         driDestroyOptionInfo(&info);
         close(fd);
-        if (screen) *id = chip;
+        if (screen) {
+            *vendor = 0x8086;
+            *device = chip;
+        }
         return screen;
     }
     return NULL;
 }
-#endif
